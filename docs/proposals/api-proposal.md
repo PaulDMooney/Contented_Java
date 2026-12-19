@@ -37,8 +37,6 @@ flowchart TD
 
     R --> V["/contentitems/versions/{versionId}<br/>version-level"]
     V -->|GET| GV["one version"]
-    V --> RS["/contentitems/versions/{versionId}/restore"]
-    RS -->|POST| RSP["copy into its own variant's<br/>WORKING draft"]
 ```
 
 ## 2. Endpoints
@@ -58,8 +56,14 @@ flowchart TD
 | `DELETE /contentitems/{identifier}/variants/{language}` | — | `204` | this variant only. Deleting the last variant deletes the content |
 | `GET /contentitems/versions/{versionId}` | — | `200` | one version, full content |
 
-Publish and restore take their target from the path; `DELETE` has no body in either
-direction (`204 No Content`).
+Publish takes its target from the path; `DELETE` has no body in either direction
+(`204 No Content`).
+
+There is no restore endpoint. Restoring an old version is a client workflow: read it with
+`GET /contentitems/versions/{versionId}`, let the user review it, and write its `data` back as
+the working draft with `PUT /contentitems/{identifier}/variants/{language}`. The old version is
+never modified. Because the write is an ordinary edit, it gets the ordinary validation, and the
+client has the content in hand to fix anything the write rejects.
 
 ## 3. Request and response shapes
 

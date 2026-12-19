@@ -174,7 +174,6 @@ this variant (the `variant_id` on the version row is checked on write).
 | **Create** content | `INSERT content_item`; for each submitted variant: `INSERT content_variant`, `INSERT content_variant_version`, set `working_version_id` to it |
 | **Edit draft** | If `working_version_id` is set, `UPDATE` that version's `data` in place — same `version_id`, same `version_created_datetime`. Otherwise `INSERT` a new version and point `working_version_id` at it. If the variant doesn't exist yet, create it first (this is how a new language is added) |
 | **Publish** | `409` if `working_version_id` is null. `UPDATE content_variant SET live_version_id = working_version_id, working_version_id = NULL`. One row, one statement. The previously live version is now archived by implication; no version row is touched. A domain event is published and consumed after commit (indexing) |
-| **Restore** | Copy the source's `data` into the working draft — `UPDATE` the existing one or `INSERT` + point, as for an edit. The source row is never modified; restore copies, it never moves |
 | **Unpublish** | `SET live_version_id = NULL`. The version becomes archived |
 | **Discard draft** | Remember `working_version_id`; `SET working_version_id = NULL`; `DELETE` that version. The one case a version row is deleted outside a content delete |
 | **Delete variant** | Null both pointers; `DELETE` its versions; `DELETE` the variant. Deleting a content's last variant deletes the content |
@@ -228,16 +227,15 @@ The full table is in [api-proposal.md](api-proposal.md#7-error-semantics).
 
 A content item is one `identifier`; a **variant** is `(identifier, language)`, one row of
 `content_variant`; a **version** belongs to one variant. Because the live and working pointers
-are on the variant, every language is versioned on its own: editing, publishing, restoring and
-deleting French never touches English. "The French version of X" is one key lookup on
+are on the variant, every language is versioned on its own: editing, publishing and deleting
+French never touches English. "The French version of X" is one key lookup on
 `(identifier, language)` followed by one on the version its `live_version_id` names.
 
 ### Invariants
 
 - `contentType` is fixed per **content item** — one column on `content_item`, never updated.
   Every variant and version shares it; a write that supplies a different one is a `400`.
-- `language` is fixed per **variant**. Restore copies `data` within the source version's own
-  variant; it is never a way to move content between languages.
+- `language` is fixed per **variant**. A version never moves between variants.
 - A content item exists iff its `content_item` row does; a variant exists iff its
   `content_variant` row does. Neither requires a `zxx` variant — a content may consist of only
   `fr`.
@@ -258,7 +256,7 @@ The full REST surface is in [api-proposal.md](api-proposal.md); the parts that f
   (`GET`/`DELETE /contentitems/{identifier}`, a content-level publish), variant-level ones off
   `identifier` + `language` (`/contentitems/{identifier}/variants/{language}` and its
   `publish` and `versions`), and version-level ones off the globally unique `versionId`
-  (`/contentitems/versions/{versionId}` and `restore`). A version is addressed directly rather
+  (`/contentitems/versions/{versionId}`). A version is addressed directly rather
   than nested, because a `versionId` already determines its content and variant.
 - **Writes name only the variants they touch.** Adding or editing variants of an existing
   content item sends just those variants — one with a `PUT` on the variant, several with a
