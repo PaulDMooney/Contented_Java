@@ -182,9 +182,8 @@ All failures carry an RFC 9457 `application/problem+json` body.
 | `404` | unknown `identifier`, variant, or `versionId` |
 | `409` | nothing to publish; a concurrent create lost the race |
 
-## Files (to be designed)
+## Files and references
 
-To be designed, along with the file model itself — see
-[content-model-redesign.md §5](content-model-redesign.md#5-files). File metadata is a separate
-concept from content items, so file endpoints will sit beside `/contentitems` rather than under
-it.
+File endpoints sit beside `/contentitems` rather than under it, since a File is not a content
+item. They, and `GET /contentitems/{identifier}/references`, are in
+[files-and-relationships.md §5](files-and-relationships.md#5-api).
