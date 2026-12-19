@@ -429,7 +429,7 @@ Designed in [files-and-relationships.md](files-and-relationships.md). In outline
 - **Bytes live in pluggable storage.** A File names a configured storage backend (S3, a local
   volume, something later), never in Postgres. The backend's type decides the shape of the
   location data and which handler reads and writes the bytes.
-- **Content items reference Files** through `$ref` objects in `data`. Every save also records
+- **Content items reference Files** through `$ref` objects in their `data`. Every save also records
   its references, to Files and to other content items, in relationship tables with real foreign
   keys, so usage and orphans are a query away.
 

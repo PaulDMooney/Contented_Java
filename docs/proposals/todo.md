@@ -103,11 +103,12 @@ duplicate check, and relationship tables for references to Files and content ite
 - **Emergency overwrite.** A break-glass replacement of a File's bytes, and everything it has to
   update or purge.
 - **Publication records.** Where a published File is served from, such as a CDN URL, and where
-  that record lives if not in `data`.
-- **Generating derivatives.** What creates renditions and text extracts, when, and how that
-  triggers re-indexing.
-- **Uploading straight to storage.** Presigned uploads into staging, with the backend verifying
-  the hash.
+  that record lives if not in content item `data`.
+- **Generating derivatives.** What creates renditions and text extracts, and when:
+  asynchronously after the save, found through lineage, or before the save at the client's
+  request, referenced directly. Likely different per content type.
+- **Uploading straight to storage.** Presigned uploads into staging, and how the server then
+  hashes bytes it never streamed.
 - **Access control.** Private Files, and who may read their bytes.
 
 ## 6. Concurrent edits

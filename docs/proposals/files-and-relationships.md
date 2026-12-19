@@ -11,21 +11,22 @@ Two words carry this design:
   where its bytes are. It is a core concept, separate from any content type. A content type
   someone calls "File" or "Document" is content that *references* a File. It is not a File.
 - A **reference** is a content version pointing at a File or at another content item. References
-  are written inside the version's `data` and also recorded in flat relationship tables, so
-  usage and orphans can be found with a query.
+  are written inside the content item version's `data` and also recorded in flat relationship
+  tables, so usage and orphans can be found with a query.
 
 The short version:
 
 - **Files** are rows in a `file` table. The bytes live in a pluggable **storage backend**, named
   by a configured id, whose type decides the shape of the location data and which handler reads
   and writes the bytes ([§1](#1-files)).
-- **Derived files**, such as image renditions or a text extract, are Files with a pointer to the
-  File they were made from ([§1](#derived-files)).
+- **Derived files**, such as image renditions or a text extract, are Files that content can
+  reference directly, like any other. A pointer to the File they were made from is kept as
+  extra information ([§1](#derived-files)).
 - **Uploads** go to a staging area first. The response reports any existing Files with the same
   hash, and the client decides whether to create a new File or use the existing one
   ([§2](#2-uploading)).
-- **References** live in `data`. On every save they are extracted into one relationship table per
-  target kind, with real foreign keys ([§3](#3-relationships)).
+- **References** live in content item `data`. On every save they are extracted into one
+  relationship table per target kind, with real foreign keys ([§3](#3-relationships)).
 - **Examples** of a Document and a Header Banner are in [§4](#4-examples).
 
 ## 1. Files
@@ -42,10 +43,9 @@ CREATE TABLE file (
   storage_backend    text        NOT NULL,             -- a configured backend id: 's3-primary'
   storage_data       jsonb       NOT NULL,             -- backend-relative locator, shaped by the backend's type
   attributes         jsonb,                            -- what the bytes are: width/height, pages, duration…
-  derived_from       uuid        REFERENCES file ON DELETE CASCADE,
-  derivation         jsonb,                            -- how it was derived; set iff derived_from is
-  created_datetime   timestamptz NOT NULL,
-  CHECK ((derived_from IS NULL) = (derivation IS NULL))
+  derived_from       uuid        REFERENCES file ON DELETE SET NULL,  -- lineage, informational
+  derivation         jsonb,                            -- how it was derived; kept if the source goes
+  created_datetime   timestamptz NOT NULL
 );
 
 CREATE INDEX ON file (hash);           -- duplicate detection; deliberately not unique
@@ -107,20 +107,31 @@ question ([§6](#6-open-questions)).
 ### Derived files
 
 Bytes generated from another File, such as image renditions or a text extract of a PDF, are
-ordinary Files with lineage:
+ordinary Files. **Content can reference them directly**, exactly as it references an original:
+a banner's `data` names the renditions it uses, a document's `data` names its text extract. A
+derived File has its own references, its own usage, and its own protection from deletion.
 
-- **`derived_from`** points at the source File. Derivatives are deleted with their source.
-- **`derivation`** records how the File was made, so it can be regenerated, and so stale
-  derivatives can be found with a query:
+**Lineage is extra information on top of that.** Two columns record where a derived File came
+from:
+
+- **`derived_from`** points at the source File.
+- **`derivation`** records how the File was made:
 
 ```json
 {"kind": "rendition", "width": 1920, "format": "webp"}
 {"kind": "text-extract", "tool": "tika", "toolVersion": "3.1"}
 ```
 
-Content normally references the **original**, and finds derivatives through lineage. Derivatives
-are regenerable, so content shouldn't pin them. Content can still reference a derivative directly
-when an editor hand-picks one ([§4](#header-banner)).
+Hooks and handlers can use it however they need. It answers questions like these:
+
+- What has been generated from this File, for the UI to list, or to regenerate when the
+  rendition settings change?
+- Which text extracts came from an old Tika version, and need redoing?
+- What was this rendition made from, for an editor looking at it?
+
+Since lineage is informational, deleting a source doesn't delete its derivatives: `derived_from`
+becomes null and `derivation` stays as a record of how the File was made. A derivative that
+content still references keeps working. One that nothing references is an ordinary orphan.
 
 ### Files have no language
 
@@ -138,11 +149,6 @@ sequenceDiagram
     participant API
     participant Storage as Storage backend
 
-    opt skip uploading a known duplicate
-        UI->>UI: hash the file locally (SHA-256)
-        UI->>API: GET /files?hash=sha256:…
-        API-->>UI: matching Files, if any
-    end
     UI->>API: POST /uploads (stream the bytes)
     API->>Storage: stream into staging, hashing on the way
     API-->>UI: uploadId, hash, size, mediaType, matches[]
@@ -157,10 +163,9 @@ sequenceDiagram
     end
 ```
 
-- **The duplicate check is part of the upload response.** The server hashes the bytes while
-  streaming them into staging, so the check costs no extra read.
-- **The optional first step** lets the UI skip uploading at all when the user picks an existing
-  File. The server never trusts that hash: a real upload is always hashed by the server.
+- **The server computes the hash, and only the server.** It hashes the bytes while streaming
+  them into staging, so the check costs no extra read, and the duplicate check comes back in the
+  upload response. A hash a client computed is never asked for or trusted.
 - **Staging lives in the destination backend**, so completing is a move within one system:
   - on a filesystem, a rename on the same volume, which is instant;
   - on S3, a copy within S3 then a delete, so the bytes never pass back through the application.
@@ -191,12 +196,12 @@ staging prefix is a backstop that needs no code.
 
 ## 3. Relationships
 
-### `data` is the system of record
+### Content item `data` is the system of record
 
-References are written inside a version's `data`, where they belong to the content. On every
-save they are also extracted into flat relationship tables, the same way Elasticsearch documents
-are derived from Postgres. The tables are an index of `data`, rebuilt on each save and
-rebuildable for everything, and they make two questions cheap:
+References are written inside a content item version's `data`, where they belong to the
+content. On every save they are also extracted into flat relationship tables, the same way
+Elasticsearch documents are derived from Postgres. The tables are an index of content item
+`data`, rebuilt on each save and rebuildable for everything, and they make two questions cheap:
 
 - **Usage:** what references this File or content item, and is the referrer live, working or
   archived?
@@ -204,8 +209,8 @@ rebuildable for everything, and they make two questions cheap:
 
 ### Finding references
 
-Finding the references in `data` is the job of each content type's hooks. The core supplies a
-default hook that uses a convention, a `$ref` object anywhere in `data`:
+Finding the references in content item `data` is the job of each content type's hooks. The core
+supplies a default hook that uses a convention, a `$ref` object anywhere in a version's `data`:
 
 ```json
 {"$ref": {"file": "0193f5a2-…"}}
@@ -254,8 +259,7 @@ erDiagram
 - **A content reference names the `identifier`.** It is language-agnostic and version-agnostic.
   Which variant and which version to follow is decided when the reference is resolved, the same
   way delivery picks a language.
-- **Derived Files aren't referenced through these tables.** Their link to the source is
-  `derived_from`.
+- **Derived Files are referenced like any other File.**
 
 ### Deleting a referenced target
 
@@ -285,8 +289,8 @@ GET /contentitems/{identifier}/references
 ### Broken references are rejected on save
 
 A save whose `data` references a File or content item that doesn't exist is a `400`, listing the
-broken paths and targets. Nothing is written. This keeps `data` and the relationship tables in
-agreement: a reference the tables don't know about can't be saved.
+broken paths and targets. Nothing is written. This keeps content item `data` and the
+relationship tables in agreement: a reference the tables don't know about can't be saved.
 
 This is the case where restoring an old version meets a deleted target. Restore is a client
 workflow ([api-proposal.md §2](api-proposal.md#2-endpoints)): the client reads the old version,
@@ -306,13 +310,12 @@ JOIN content_variant cv
 WHERE r.file_id = :fileId;
 ```
 
-Original Files that no version references:
+Files that no version references:
 
 ```sql
 SELECT f.*
 FROM file f
-WHERE f.derived_from IS NULL
-  AND NOT EXISTS (SELECT 1 FROM content_variant_version_file_ref r
+WHERE NOT EXISTS (SELECT 1 FROM content_variant_version_file_ref r
                   WHERE r.file_id = f.file_id);
 ```
 
@@ -321,7 +324,7 @@ Joining to the pointers instead, as in the first query, finds Files referenced o
 ## 4. Examples
 
 Ids are shortened. Content types are illustrative: the core knows nothing about "document" or
-"header-banner"; it only sees `$ref` objects in `data`.
+"header-banner"; it only sees `$ref` objects in content item `data`.
 
 ### Document
 
@@ -346,14 +349,16 @@ All four have `storage_backend` `s3-primary` and `storage_data` like `{"key": "9
 {
   "title": "Annual report 2025",
   "summary": "Our results for the year.",
-  "file": {"$ref": {"file": "F1"}}
+  "file": {"$ref": {"file": "F1"}},
+  "textExtract": {"$ref": {"file": "F1x"}}
 }
 
 // fr variant, version V2
 {
   "title": "Rapport annuel 2025",
   "summary": "Nos résultats de l'année.",
-  "file": {"$ref": {"file": "F2"}}
+  "file": {"$ref": {"file": "F2"}},
+  "textExtract": {"$ref": {"file": "F2x"}}
 }
 ```
 
@@ -362,15 +367,23 @@ All four have `storage_backend` `s3-primary` and `storage_data` like `{"key": "9
 | `version_id` | `file_id` | `metadata` |
 |---|---|---|
 | `V1` | `F1` | `{"paths": ["$.file"]}` |
+| `V1` | `F1x` | `{"paths": ["$.textExtract"]}` |
 | `V2` | `F2` | `{"paths": ["$.file"]}` |
+| `V2` | `F2x` | `{"paths": ["$.textExtract"]}` |
 
-**Indexing.** The Document's indexing hook receives the version, finds its referenced File, looks
-up that File's `text-extract` derivative, and reads the text through the storage handler into the
-search document's body. The extracted text never sits in `data` or in a database row.
+**Indexing.** The Document's indexing hook receives the version, follows `textExtract` to `F1x`,
+and reads the text through the storage handler into the search document's body. The extracted
+text never sits in content item `data` or in a database row. If the extract were instead made
+asynchronously after the save, the hook would find it through `F1`'s lineage rather than a
+reference ([§6](#6-open-questions)).
 
-**Replacing the PDF.** The editor uploads a corrected PDF, which becomes a new File `F3`, and
-saves the English draft referencing it. Publishing makes that live. The archived `V1` still
-references `F1`, so history shows exactly what was published.
+**Lineage at work.** When Tika is upgraded, a query on `derivation` finds every extract made by
+the old version, and `derived_from` says which PDF to re-extract each one from.
+
+**Replacing the PDF.** The editor uploads a corrected PDF, which becomes a new File `F3` with a
+new extract `F3x`, and saves the English draft referencing both. Publishing makes that live. The
+archived `V1` still references `F1` and `F1x`, so history shows exactly what was published and
+what it was searchable by.
 
 **Where it's served from.** A Document will likely also need to say where its File is published,
 such as a CDN URL. That's a publication record, not authored content, and is an open question
@@ -389,52 +402,51 @@ page. The image was generated at several sizes.
 | `F5a` | `summer-beach-1920.webp` | `image/webp` | `F5` | `{"kind": "rendition", "width": 1920, "format": "webp"}` | `{"width": 1920, "height": 640}` |
 | `F5b` | `summer-beach-768.webp` | `image/webp` | `F5` | `{"kind": "rendition", "width": 768, "format": "webp"}` | `{"width": 768, "height": 256}` |
 
-**Content item** `B1`, `contentType` `header-banner`, two variants that share the image:
+**Content item** `B1`, `contentType` `header-banner`, two variants that share the image and its
+renditions:
 
 ```json
 // en variant, version V7
 {
   "headline": "Summer sale",
   "altText": "A beach at sunset",
-  "background": {"$ref": {"file": "F5"}},
+  "background": {
+    "original": {"$ref": {"file": "F5"}},
+    "renditions": [
+      {"$ref": {"file": "F5a"}},
+      {"$ref": {"file": "F5b"}}
+    ]
+  },
   "link": {"$ref": {"content": "P1"}}
 }
 
-// fr variant, version V8
-{
-  "headline": "Soldes d'été",
-  "altText": "Une plage au coucher du soleil",
-  "background": {"$ref": {"file": "F5"}},
-  "link": {"$ref": {"content": "P1"}}
-}
+// fr variant, version V8: the same, with "Soldes d'été" and French alt text
 ```
 
-**Relationship rows:**
+**Relationship rows** for `V7`; `V8` has the same:
 
 | table | `version_id` | target | `metadata` |
 |---|---|---|---|
-| file | `V7` | `F5` | `{"paths": ["$.background"]}` |
-| file | `V8` | `F5` | `{"paths": ["$.background"]}` |
+| file | `V7` | `F5` | `{"paths": ["$.background.original"]}` |
+| file | `V7` | `F5a` | `{"paths": ["$.background.renditions[0]"]}` |
+| file | `V7` | `F5b` | `{"paths": ["$.background.renditions[1]"]}` |
 | content | `V7` | `P1` | `{"paths": ["$.link"]}` |
-| content | `V8` | `P1` | `{"paths": ["$.link"]}` |
 
-**Renditions are found, not referenced.** The banner references only the original `F5`. Whatever
-renders the banner asks for `F5`'s derivatives and picks one by `attributes.width`. A new size
-can be generated later without editing any content, and deleting `F5` deletes its renditions.
+**Rendering.** Whatever renders the banner reads the renditions straight from `data` and picks
+one by each File's `attributes.width`. Which renditions a banner uses is an editorial choice
+recorded in its version, so a hand-picked crop for small screens is just another entry in the
+list.
 
-If an editor hand-picks a crop for small screens, that crop is referenced directly, and the
-paths in `metadata` say which is which:
+**Lineage at work.** The UI can show that `F5a` and `F5b` were generated from `F5`. If the
+rendition settings change, `GET /files/F5/derivatives` lists what to regenerate, and the editor
+saves a new draft referencing the new renditions.
 
-```json
-"background": {"$ref": {"file": "F5"}},
-"backgroundMobile": {"$ref": {"file": "F6"}}
-```
-
-**Deleting the image.** `DELETE /files/F5` is a `409`, because both live banner variants
+**Deleting the original.** `DELETE /files/F5` is a `409`, because both live banner variants
 reference it. `GET /files/F5/references` shows the UI which content would break. With
-`?force=true` the File, its renditions and the four file rows go. The live banners still hold
-the `$ref` in `data` but it now resolves to nothing, and the next save of either banner is
-rejected until the editor picks a new background.
+`?force=true`, `F5` and its two reference rows go. The renditions stay: their `derived_from`
+becomes null, they're still referenced, and the live banners still render. The live banners'
+`background.original` now resolves to nothing, and the next save of either banner is rejected
+until the editor removes or replaces it.
 
 ## 5. API
 
@@ -444,7 +456,6 @@ These sit beside `/contentitems`, since a File is not a content item.
 |---|---|---|---|
 | `POST /uploads` | the bytes, with the filename; optional `backend` | `201` | `{ uploadId, hash, sizeBytes, mediaType, matches: [File…] }`. Stages the bytes; creates no File |
 | `POST /uploads/{uploadId}/complete` | `{"action": "create"}` or `{"action": "useExisting", "fileId": …}` | `201` + `Location: /files/{fileId}`, or `200` | `404` if the upload is unknown or expired |
-| `GET /files?hash={hash}` | — | `200` | Files with this hash, for the duplicate check |
 | `GET /files/{fileId}` | — | `200` | the File's metadata |
 | `GET /files/{fileId}/content` | — | `200` or `302` | the bytes, streamed or redirected to the backend (for example a presigned URL), as the backend's handler decides |
 | `GET /files/{fileId}/derivatives` | — | `200` | Files derived from this one |
@@ -463,14 +474,22 @@ Deleting a content item follows the same `409` and `?force=true` rule as deletin
   and not part of the normal API.
 - **Publication records.** Where a published File is served from, such as a CDN URL. It's
   produced by publishing, not authored, so it likely belongs in a record the publish step writes
-  next to the version rather than in `data`. This depends on the push-publishing question in
-  [todo.md §2](todo.md#2-multi-datacenter-scalability).
-- **Generating derivatives.** What creates renditions and text extracts, and when: on upload, on
-  first reference, or on demand. A derivative made after content was indexed means re-indexing
-  the live content that references its source, which depends on the events in
-  [todo.md §3](todo.md#3-hooks-and-ordering).
+  next to the version rather than in content item `data`. This depends on the push-publishing
+  question in [todo.md §2](todo.md#2-multi-datacenter-scalability).
+- **Generating derivatives.** What creates renditions and text extracts, and when. It will
+  probably differ by content type. Two shapes seem likely:
+  - **Asynchronously, after the save.** A handler creates the derivative later, for example a
+    text extractor. The content doesn't reference it; handlers that need it, such as the indexer,
+    find it by following the lineage from the File the content does reference. A derivative made
+    after the content was indexed still means re-indexing that content, which depends on the
+    events in [todo.md §3](todo.md#3-hooks-and-ordering).
+  - **Before the save, driven by the client.** After a successful upload, the UI asks for the
+    derivatives it wants, for example through an API that names a derivation handler such as
+    `textextractor` or `renditionmaker`, or creates them some other way. By the time the content
+    is saved, the derivatives exist and the content references them directly.
 - **Uploading straight to storage.** Whether large uploads can go straight to staging with a
-  presigned URL instead of through the application. The server would then rely on the backend to
-  verify a hash the client supplies (S3 can verify a SHA-256 checksum on upload).
+  presigned URL instead of through the application. The server no longer sees the bytes as they
+  arrive, so it would have to read them back from staging to hash them, or use a checksum the
+  backend computes itself. A hash the client supplies is still not trusted.
 - **Access control.** Whether some Files are private, and how `GET /files/{fileId}/content`
   decides who may read them.
