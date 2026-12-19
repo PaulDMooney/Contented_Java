@@ -102,8 +102,9 @@ duplicate check, and relationship tables for references to Files and content ite
 
 - **Emergency overwrite.** A break-glass replacement of a File's bytes, and everything it has to
   update or purge.
-- **Publication records.** Where a published File is served from, such as a CDN URL, and where
-  that record lives if not in content item `data`.
+- **What happens during publication.** Uploading Files to a CDN on publish: where the URL is
+  stored, and how a publish avoids uploading again. Early ideas in
+  [WIP_publishing.md](WIP_publishing.md).
 - **Generating derivatives.** What creates renditions and text extracts, and when:
   asynchronously after the save, found through lineage, or before the save at the client's
   request, referenced directly. Likely different per content type.

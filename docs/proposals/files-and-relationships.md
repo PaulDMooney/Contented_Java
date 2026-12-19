@@ -386,7 +386,7 @@ archived `V1` still references `F1` and `F1x`, so history shows exactly what was
 what it was searchable by.
 
 **Where it's served from.** A Document will likely also need to say where its File is published,
-such as a CDN URL. That's a publication record, not authored content, and is an open question
+such as a CDN URL. That's produced by publishing, not authored, and is an open question
 ([§6](#6-open-questions)).
 
 ### Header Banner
@@ -472,10 +472,20 @@ Deleting a content item follows the same `409` and `?force=true` rule as deletin
   re-index what used them; purge CDN copies; and leave an audit record. It silently changes every
   version that references the File, archived ones included, which is why it's an emergency tool
   and not part of the normal API.
-- **Publication records.** Where a published File is served from, such as a CDN URL. It's
-  produced by publishing, not authored, so it likely belongs in a record the publish step writes
-  next to the version rather than in content item `data`. This depends on the push-publishing
-  question in [todo.md §2](todo.md#2-multi-datacenter-scalability).
+- **What happens during publication.** Publishing may need to do more than move a pointer, for
+  example upload a Document's PDF to a CDN. That raises where the CDN URL is stored, and how a
+  publish knows a File is already there. Ideas so far, sketched in
+  [WIP_publishing.md](WIP_publishing.md):
+  - Publication data lives in its own tables, beside the version, not in content item `data` or
+    on the `file` row. Several content items can publish the same File to different places.
+  - Configured **publish targets**, like storage backends, whose type selects a handler.
+  - A `file_publication` row per object at a target, holding the handler's data (such as the
+    public URL), and a join table linking it to the versions that use it. Current publications
+    are those linked to a live version; history is all of them.
+  - A content type's publish hook checks for an existing row before uploading, and links to it
+    instead of uploading again.
+  - Uploading before the pointers move, so a failed upload fails the publish, rather than after
+    commit. Either way, publish gains phases ([todo.md §3](todo.md#3-hooks-and-ordering)).
 - **Generating derivatives.** What creates renditions and text extracts, and when. It will
   probably differ by content type. Two shapes seem likely:
   - **Asynchronously, after the save.** A handler creates the derivative later, for example a
