@@ -27,9 +27,9 @@ The short version:
 - **A shared base layer** — language-agnostic fields kept once in `zxx` and merged under each
   language per content type — is an optional extension with no schema change
   ([§4](#4-optional-extension-a-shared-base-layer)).
-- **Files** are a separate concept: binaries in their own storage, file metadata in a store of
-  its own, and content items related to that metadata. The design is still to be done
-  ([§5](#5-files)).
+- **Files** are a separate concept: binaries in pluggable storage, a `file` table of metadata,
+  and content items referencing Files, with every reference also recorded in a relationship
+  table ([§5](#5-files), designed in [files-and-relationships.md](files-and-relationships.md)).
 - **Alternatives considered** — linking separate content items as translations through generic
   groups, and sharing data by reference instead of by layer — are in
   [§6](#6-alternatives-considered).
@@ -47,7 +47,7 @@ The short version:
 | What does **no language** mean? | Some content is not for any particular language (an image, a settings record, a product SKU). The model has to represent that honestly rather than defaulting it to English |
 | Can variants **share** data? | A blog's `author`, `heroImage` and `publishDate` are the same in every language; `title` and `body` are not. Copying the shared fields into every variant works but drifts |
 | How does **delivery** get a variant? | A client asks for a specific language and gets that variant's live version. *Which* language to ask for — and what to fall back to when it's missing — is the client's policy, not the service's; the service only has to make the available languages visible |
-| What does the system know about **files**? | Files are a separate concept from content items; how the two relate is still open ([§5](#5-files)) |
+| What does the system know about **files**? | Files are a separate concept from content items, which reference them ([§5](#5-files)) |
 
 ### Representing "no language"
 
@@ -174,7 +174,6 @@ this variant (the `variant_id` on the version row is checked on write).
 | **Create** content | `INSERT content_item`; for each submitted variant: `INSERT content_variant`, `INSERT content_variant_version`, set `working_version_id` to it |
 | **Edit draft** | If `working_version_id` is set, `UPDATE` that version's `data` in place — same `version_id`, same `version_created_datetime`. Otherwise `INSERT` a new version and point `working_version_id` at it. If the variant doesn't exist yet, create it first (this is how a new language is added) |
 | **Publish** | `409` if `working_version_id` is null. `UPDATE content_variant SET live_version_id = working_version_id, working_version_id = NULL`. One row, one statement. The previously live version is now archived by implication; no version row is touched. A domain event is published and consumed after commit (indexing) |
-| **Restore** | Copy the source's `data` into the working draft — `UPDATE` the existing one or `INSERT` + point, as for an edit. The source row is never modified; restore copies, it never moves |
 | **Unpublish** | `SET live_version_id = NULL`. The version becomes archived |
 | **Discard draft** | Remember `working_version_id`; `SET working_version_id = NULL`; `DELETE` that version. The one case a version row is deleted outside a content delete |
 | **Delete variant** | Null both pointers; `DELETE` its versions; `DELETE` the variant. Deleting a content's last variant deletes the content |
@@ -228,16 +227,15 @@ The full table is in [api-proposal.md](api-proposal.md#7-error-semantics).
 
 A content item is one `identifier`; a **variant** is `(identifier, language)`, one row of
 `content_variant`; a **version** belongs to one variant. Because the live and working pointers
-are on the variant, every language is versioned on its own: editing, publishing, restoring and
-deleting French never touches English. "The French version of X" is one key lookup on
+are on the variant, every language is versioned on its own: editing, publishing and deleting
+French never touches English. "The French version of X" is one key lookup on
 `(identifier, language)` followed by one on the version its `live_version_id` names.
 
 ### Invariants
 
 - `contentType` is fixed per **content item** — one column on `content_item`, never updated.
   Every variant and version shares it; a write that supplies a different one is a `400`.
-- `language` is fixed per **variant**. Restore copies `data` within the source version's own
-  variant; it is never a way to move content between languages.
+- `language` is fixed per **variant**. A version never moves between variants.
 - A content item exists iff its `content_item` row does; a variant exists iff its
   `content_variant` row does. Neither requires a `zxx` variant — a content may consist of only
   `fr`.
@@ -258,7 +256,7 @@ The full REST surface is in [api-proposal.md](api-proposal.md); the parts that f
   (`GET`/`DELETE /contentitems/{identifier}`, a content-level publish), variant-level ones off
   `identifier` + `language` (`/contentitems/{identifier}/variants/{language}` and its
   `publish` and `versions`), and version-level ones off the globally unique `versionId`
-  (`/contentitems/versions/{versionId}` and `restore`). A version is addressed directly rather
+  (`/contentitems/versions/{versionId}`). A version is addressed directly rather
   than nested, because a `versionId` already determines its content and variant.
 - **Writes name only the variants they touch.** Adding or editing variants of an existing
   content item sends just those variants — one with a `PUT` on the variant, several with a
@@ -423,19 +421,17 @@ pattern, and `ResolvedVariant` is the input that lets the outbound ones see both
 
 ## 5. Files
 
-**To be designed.** The direction so far:
+Designed in [files-and-relationships.md](files-and-relationships.md). In outline:
 
-- **Binary storage is its own system.** The bytes live in object storage (S3, GCS, MinIO, a CDN
-  in front), never in Postgres.
-- **File metadata is its own concept, not a content item.** Alongside the binary storage, the
-  system keeps a record per file — where it lives, its type, size, checksum, and whatever else
-  files need — in storage of its own, with its own lifecycle. It does not go through the content
-  item → variant → version model.
-- **Content items relate to file metadata.** A content item can reference files (a blog's hero
-  image, a product's datasheet), and that relationship is modelled explicitly rather than as an
-  opaque URL inside `data`.
-
-The open questions for that design are listed in [todo.md](todo.md#5-files).
+- **A File is its own concept, not a content item.** A `file` row records one stored binary:
+  its name, size, hash, detected media type, and where its bytes are. It does not go through the
+  content item → variant → version model, and it has no language.
+- **Bytes live in pluggable storage.** A File names a configured storage backend (S3, a local
+  volume, something later), never in Postgres. The backend's type decides the shape of the
+  location data and which handler reads and writes the bytes.
+- **Content items reference Files** through `$ref` objects in their `data`. Every save also records
+  its references, to Files and to other content items, in relationship tables with real foreign
+  keys, so usage and orphans are a query away.
 
 ## 6. Alternatives considered
 

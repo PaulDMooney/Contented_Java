@@ -109,7 +109,6 @@ A version's **state** is not stored. It is read off the pointers:
 | **Create** | insert a content item and a version; `working` points at the version. Nothing is live yet |
 | **Edit** | overwrite the working version's `data` in place. If there is no working version, insert one and point `working` at it |
 | **Publish** | `live = working; working = NULL`. One row, one statement. The version that *was* live is now pointed to by nothing — it is history, untouched |
-| **Restore** | copy an old version's `data` into the working draft. The old version is never modified; restore copies, it never moves |
 
 ```mermaid
 flowchart LR
@@ -180,9 +179,9 @@ row it belongs to — a variant of a content item, a version of a variant — so
 which table it joins.
 
 Nothing from stage 2 changes meaning. State is still derived from the pointers; the working
-version is still the only mutable one; publish is still one row's pointers moving; restore still
-copies. The unit all of that applies to is now the variant instead of the content item — which
-is exactly "each language publishes on its own".
+version is still the only mutable one; publish is still one row's pointers moving. The unit
+all of that applies to is now the variant instead of the content item — which is
+exactly "each language publishes on its own".
 
 Three things are new:
 

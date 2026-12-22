@@ -94,22 +94,29 @@ brought in so it can be searched, related to, or delivered alongside native cont
 
 ## 5. Files
 
-**Settled** ([content-model-redesign.md §5](content-model-redesign.md#5-files)): binaries live in
-their own storage system, never in Postgres. File metadata is its own concept with its own store
-and lifecycle, separate from content items. Content items relate to file metadata explicitly,
-not through opaque URLs inside `data`.
+**Settled** ([files-and-relationships.md](files-and-relationships.md)): the `file` table, storage
+backends chosen by configured id, derived Files with lineage, the staged upload flow with its
+duplicate check, and relationship tables for references to Files and content items.
+
+**To answer** (detailed in [files-and-relationships.md §6](files-and-relationships.md#6-open-questions)):
+
+- **Emergency overwrite.** A break-glass replacement of a File's bytes, and everything it has to
+  update or purge.
+- **What happens during publication.** Uploading Files to a CDN on publish: where the URL is
+  stored, and how a publish avoids uploading again. Early ideas in
+  [WIP_publishing.md](WIP_publishing.md).
+- **Generating derivatives.** What creates renditions and text extracts, and when:
+  asynchronously after the save, found through lineage, or before the save at the client's
+  request, referenced directly. Likely different per content type.
+- **Uploading straight to storage.** Presigned uploads into staging, and how the server then
+  hashes bytes it never streamed.
+- **Access control.** Private Files, and who may read their bytes.
+
+## 6. Concurrent edits
 
 **To answer:**
 
-- **Versioning.** Whether a live or archived version can keep pointing at a file that is later
-  replaced, and so whether stored objects need to be write-once to keep history trustworthy.
-- **The relationship.** Whether the link between content items and file metadata is a table of
-  its own, and whether it attaches per version, per variant or per content item.
-- **Language.** Whether file metadata needs language variants of its own (translated alt text, a
-  French PDF), or whether that belongs on the referring content.
-- **Search.** What search documents carry for a referenced file, and therefore whether a file
-  change has to re-index the content that references it.
-- **Uploads.** The upload flow — ideally clients upload straight to storage rather than through
-  the application — and how unreferenced uploads are cleaned up.
-- **Deletion.** What happens to a file that content still references, and to the stored bytes
-  when its metadata is deleted.
+- **Optimistic concurrency on the working draft.** Two editors, or a client restoring an old
+  version with a read followed by a write, can silently overwrite each other's changes to the
+  working draft. Whether writes carry the version they were based on (an `ETag` and `If-Match`,
+  or a field in the body), and what a conflicting write returns (`412` or `409`).
