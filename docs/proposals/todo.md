@@ -38,6 +38,7 @@ another for rebuilds; a rebuild is that same code run over every content item in
   one index distinguished by a field. This interacts with the push-publishing question in
   [§2](#2-multi-datacenter-scalability): if live content is served from separate live
   instances, the authoring instance may not need a live index at all.
+  [publication-channels.md](publication-channels.md) proposes one index per channel.
 
 ## 2. Multi-datacenter scalability
 
@@ -60,6 +61,9 @@ coordination.
   - what is pushed (versions, rendered documents, or search documents) and how a live instance
     acknowledges or rejects a push;
   - how unpublish and delete reach the live instances.
+
+  [publication-channels.md](publication-channels.md) proposes channels within one instance
+  instead, with push publishing as the counter-proposal.
 
 ## 3. Hooks and ordering
 
