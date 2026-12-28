@@ -71,18 +71,17 @@ Notes on the fields:
 A File names a **configured backend**, not a storage type:
 
 ```yaml
-contented:
-  storage:
-    backends:
-      s3-primary:
-        type: s3
-        bucket: contented-files
-        prefix: files/
-        staging-prefix: staging/
-      local-archive:
-        type: filesystem
-        root: /var/lib/contented/files
-        staging-root: /var/lib/contented/staging
+storage:
+  backends:
+    s3-primary:
+      type: s3
+      bucket: example-files
+      prefix: files/
+      staging-prefix: staging/
+    local-archive:
+      type: filesystem
+      root: /var/lib/files
+      staging-root: /var/lib/files-staging
 ```
 
 - The backend's **type** selects a `StorageHandler` bean, found by type the same way content-type
@@ -476,16 +475,16 @@ Deleting a content item follows the same `409` and `?force=true` rule as deletin
   example upload a Document's PDF to a CDN. That raises where the CDN URL is stored, and how a
   publish knows a File is already there. Ideas so far, sketched in
   [WIP_publishing.md](WIP_publishing.md):
-  - Publication data lives in its own tables, beside the version, not in content item `data` or
-    on the `file` row. Several content items can publish the same File to different places.
+  - **Publish records:** freeform publish-time data, such as a File's CDN URL, that a content
+    type's publish hook reads, creates and updates. Records belong to a content item, variant or
+    version, and outlive versions, so a hook can see that a File is already on the CDN and skip
+    the upload. They're kept apart from content item `data` and from the `file` row.
   - Configured **publish targets**, like storage backends, whose type selects a handler.
-  - A `file_publication` row per object at a target, holding the handler's data (such as the
-    public URL), and a join table linking it to the versions that use it. Current publications
-    are those linked to a live version; history is all of them.
-  - A content type's publish hook checks for an existing row before uploading, and links to it
-    instead of uploading again.
-  - Uploading before the pointers move, so a failed upload fails the publish, rather than after
-    commit. Either way, publish gains phases ([todo.md §3](todo.md#3-hooks-and-ordering)).
+  - **Phase 1, synchronous:** the publish runs its hooks, then moves the pointers in one
+    transaction, multi-variant publishes included, and responds `200`. A failed hook means
+    nothing goes live.
+  - **Phase 2, long-running:** publish jobs that can be tracked, cancelled and resumed, returning
+    `202 Accepted`, run on a job library such as db-scheduler or JobRunr.
 - **Generating derivatives.** What creates renditions and text extracts, and when. It will
   probably differ by content type. Two shapes seem likely:
   - **Asynchronously, after the save.** A handler creates the derivative later, for example a
