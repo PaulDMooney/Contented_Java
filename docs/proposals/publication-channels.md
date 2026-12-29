@@ -1,8 +1,13 @@
 # Publication channels
 
-How content moves from being written, to being reviewed, to being public. This builds on the
-versioning model in [content-model-redesign.md](content-model-redesign.md) and the publishing
-sketch in [WIP_publishing.md](WIP_publishing.md).
+How content moves from being written, to being reviewed, to being public.
+
+This is an evolution of the design in the other proposals, the **base design** here: the content
+model in [content-model-redesign.md](content-model-redesign.md), its API in
+[api-proposal.md](api-proposal.md), [files-and-relationships.md](files-and-relationships.md), and
+the publishing sketch in [WIP_publishing.md](WIP_publishing.md). Those describe a system where a
+variant is either live or not, and they stand on their own. This document adds stages between the
+draft and the public, and describes what changes in each of them as a result.
 
 A **channel** is a named place content is published to. There are two to begin with:
 
@@ -17,27 +22,48 @@ all of them. Nor are they output formats such as web, mobile or email.
 
 The short version:
 
+- **What changes, and what doesn't,** is summarized in [§1](#1-what-changes).
 - **A channel is a pointer.** For each variant, a channel names the one version it currently
-  shows. It replaces the single `live` pointer ([§1](#1-model)).
+  shows. It replaces the base design's single `live` pointer ([§2](#2-model)).
 - **Publishing points a channel at a version.** Promoting from `preview` to `public` points
-  `public` at the version `preview` already shows. Nothing is copied ([§2](#2-publishing)).
+  `public` at the version `preview` already shows. Nothing is copied ([§3](#3-publishing)).
 - **Publishing to a channel publishes to every channel before it,** so going straight to `public`
-  updates `preview` too ([§2](#channels-are-ordered)).
-- **Channels never mix.** Merging, references, search and published files are all resolved within
-  one channel ([§3](#3-everything-resolves-within-one-channel)).
+  updates `preview` too ([§3](#channels-are-ordered)).
+- **Channels never mix.** Merging, references and search are all resolved within one channel
+  ([§4](#4-everything-resolves-within-one-channel)).
 - **More channels,** in sequence or in parallel, are configuration that can come later
-  ([§5](#5-more-channels-later)).
+  ([§6](#6-more-channels-later)).
 - **The counter-proposal** is a separate instance per environment, with content pushed between
-  them ([§8](#8-counter-proposal-push-publish)).
+  them ([§9](#9-counter-proposal-push-publish)).
 
-## 1. Model
+## 1. What changes
 
-The redesign's variant has two pointers, `working_version_id` and `live_version_id`. The working
-pointer stays. The live pointer becomes a row per channel:
+| | Base design | With channels |
+|---|---|---|
+| What a variant points at | a `live` and a `working` version | a `working` version, and one version per channel ([§2](#2-model)) |
+| States | `WORKING`, `LIVE`, `ARCHIVED` | `WORKING`, `PUBLISHED`, `ARCHIVED`, plus the list of channels ([§2](#state)) |
+| Publish | draft → live | draft → a channel and every channel before it ([§3](#3-publishing)) |
+| Promote | — | one channel → a later one ([§3](#3-publishing)) |
+| Unpublish | clear the live pointer | remove the variant from one channel ([§3](#3-publishing)) |
+| Base layer merge | live over live | versions in the same channel ([§4](#4-everything-resolves-within-one-channel)) |
+| Search | one index of live versions | one index per channel ([§4](#4-everything-resolves-within-one-channel)) |
+| Publish records | belong to a version | the same, and can be specific to a channel ([§4](#publish-records)) |
+| What protects a File or content item from deletion | a reference from the live or working version | a reference from the working version or any channel ([§4](#usage-and-deletion)) |
+| API | `…/live`, `{ working, live }` | the channel is named in the path, and in the response ([§7](#7-api)) |
+
+**What stays the same:** content items, language variants and versions; the working draft as the
+only thing that can be edited; state derived from pointers; publishing as a pointer move; Files,
+uploads, `$ref` references and the relationship tables; and which hooks each content type
+supplies.
+
+The base design's `live` is what this document calls `public`.
+
+## 2. Model
+
+In the base design a variant has two pointers, `working_version_id` and `live_version_id`. The
+working pointer stays. The live pointer becomes a row per channel in a new table:
 
 ```sql
--- content_variant loses live_version_id and keeps working_version_id
-
 CREATE TABLE content_variant_channel (
   variant_id          uuid        NOT NULL REFERENCES content_variant ON DELETE CASCADE,
   channel             text        NOT NULL,   -- a configured channel id: 'preview', 'public'
@@ -72,13 +98,14 @@ editing. All three can differ at once:
 | `preview` | `V2` | being reviewed |
 | `public` | `V1` | what readers see |
 
-If previewing only ever meant "show me the current draft", the working pointer would be enough
-and `preview` wouldn't need to be a channel.
+Letting authors see their own draft in the frontend would be useful too ([§8](#8-open-questions)),
+but it wouldn't replace `preview`. Someone approving content needs a version that can't change
+after they approve it.
 
 ### State
 
-A version can now be in several channels, so a single `LIVE` state no longer describes it. State
-is still derived from the pointers:
+A version can now be in several channels, so the base design's `LIVE` no longer describes it. It
+becomes `PUBLISHED`, with the channels listed beside it. State is still derived from the pointers:
 
 | Pointed to by | `state` | `channels` | Mutable? |
 |---|---|---|---|
@@ -86,7 +113,10 @@ is still derived from the pointers:
 | one or more channels | `PUBLISHED` | for example `["preview", "public"]` | no |
 | nothing | `ARCHIVED` | `[]` | no |
 
-## 2. Publishing
+## 3. Publishing
+
+The base design has one move, from draft to live. With channels, a publish names where it's going,
+and a version can be moved on from one channel to the next:
 
 | Operation | What happens, inside one transaction |
 |---|---|
@@ -127,9 +157,10 @@ So `preview` always shows either what is `public` or something newer, never some
 Unpublishing keeps to the same rule: a variant is taken out of `public` before it can be taken out
 of `preview`.
 
-### What carries over
+### What this means for the publish flow
 
-The rest of the publish design carries over:
+The synchronous publish in [WIP_publishing.md §2](WIP_publishing.md#2-phase-1-synchronous-publish)
+keeps its steps: run the hooks, commit, re-index, respond `200`. What changes in each:
 
 - **Several variants publish together.** A publish that lists `zxx`, `fr` and `de` moves all their
   pointers in one transaction, in every channel it reaches.
@@ -137,33 +168,75 @@ The rest of the publish design carries over:
   one. A failed hook means no pointer moves in any channel.
 - **If the source moved while the hooks ran,** the publish is a `409`. The source is the working
   pointer or, for a promotion, the source channel's pointer.
+- **After the commit,** each updated channel's index is updated.
 
-## 3. Everything resolves within one channel
+## 4. Everything resolves within one channel
 
 A reader of a channel sees only what is in that channel. There is no falling back to another one.
 
 - **Shared base layer.** The `fr` document in `preview` is `preview`'s `fr` version merged with
-  `preview`'s `zxx` version. Promoting `zxx` changes every language in the target channel, and
-  only there.
-- **References.** A `$ref` to a content item names its `identifier`. Which version to follow is
+  `preview`'s `zxx` version, where the base design merges live with live. Publishing `zxx` to a
+  channel therefore re-indexes every language in that channel. The merge rules, and the
+  `VariantMerger` beans that apply them, are unchanged.
+- **References.** A `$ref` to a content item still names its `identifier`. Which version to follow is
   decided by the channel it's read in. A banner in `public` linking to a page that is only in
   `preview` has a link that doesn't resolve in `public`. The service doesn't check for this when
   publishing; the frontend handles a reference that isn't there.
 - **Search.** Each channel has its own index, built by the same indexing hooks. A separate index
   means a query against `public` can't return a preview document because a filter was forgotten.
-  Publishing to a channel re-indexes that channel.
-- **Publish records and targets.** Publish records gain a `channel`, which joins their unique key.
-  Each channel names its own publish targets, so a preview PDF goes to a preview location, and its
-  URL never appears in `public`.
+  Rebuilding an index walks the versions in one channel, instead of all live versions.
 
-Files themselves are not in a channel. A File is available to any version that references it, and
-only its published copies belong to a channel.
+### Publish records
 
-**Deletion protection** covers every channel. Deleting a File or content item is a `409` if the
-working version, or a version in any channel, references it. Archived versions still don't
-protect a target.
+A publish record belongs to a version ([WIP_publishing.md §1](WIP_publishing.md#1-publish-records)),
+so it goes wherever the version goes. Publishing a Document to `preview` uploads its PDF and creates
+the record. Promoting that version to `public` finds the record already there, and nothing is
+uploaded again. Meanwhile, the version `public` was showing kept its own record.
 
-## 4. Configuration
+Some publish-time data may differ between channels, such as a PDF uploaded to a separate preview
+location. For that, `publish_record` gains an **optional** channel, which the hook sets when it
+needs to:
+
+```sql
+-- publish_record adds:
+  channel  text,   -- null: applies in every channel
+
+-- and the unique key becomes:
+CREATE UNIQUE INDEX ON publish_record (version_id, coalesce(channel, ''), kind, record_key);
+```
+
+- **Each File needs its own path on the CDN.** If a new PDF took over the old one's path,
+  publishing it to `preview` would replace the one `public` is still serving.
+- **Files published to a public CDN aren't private.** Anyone with the URL can fetch the PDF while
+  its Document is only in `preview`. Content that has to stay private until then needs a separate
+  preview target.
+
+### Usage and deletion
+
+A File is not in a channel. It is available to any version that references it. The relationship
+tables don't change either, since they record references per version.
+
+What changes is which references count. Deleting a File or content item is a `409` if the working
+version, **or a version in any channel**, references it. Archived versions still don't protect a
+target. The usage query in
+[files-and-relationships.md §3](files-and-relationships.md#usage-and-orphan-queries) becomes:
+
+```sql
+SELECT cv.identifier, cv.language, r.version_id,
+       CASE WHEN r.version_id = cv.working_version_id THEN 'WORKING' ELSE 'PUBLISHED' END AS state,
+       array_remove(array_agg(c.channel), NULL) AS channels
+FROM content_variant_version_file_ref r
+JOIN content_variant_version v ON v.version_id = r.version_id
+JOIN content_variant cv ON cv.variant_id = v.variant_id
+LEFT JOIN content_variant_channel c ON c.version_id = r.version_id
+WHERE r.file_id = :fileId
+  AND (r.version_id = cv.working_version_id OR c.version_id IS NOT NULL)
+GROUP BY cv.variant_id, r.version_id;
+```
+
+The `…/references` endpoints return `state` and `channels` for each reference.
+
+## 5. Configuration
 
 Channels are configured by id, like storage backends:
 
@@ -172,19 +245,21 @@ publishing:
   channels:
     preview:
       index: content-preview
-      targets: [cdn-preview]
+      targets: [cdn-main]
     public:
       after: [preview]
       index: content-public
       targets: [cdn-main]
 ```
 
-`after` sets the order: the channels that come directly before this one.
+- **`after`** sets the order: the channels that come directly before this one.
+- **`targets`** are the publish targets the channel's hooks use. Channels can share one, as here, or
+  have their own.
 
 Channel ids are permanent: an id can't be renamed or removed while any variant has a version in
 that channel. Publishing to an unknown channel is a `400`.
 
-## 5. More channels later
+## 6. More channels later
 
 The table already holds any number of channels, so adding one is configuration, plus indexing the
 content published to it. `after` can describe a sequence or parallel stages:
@@ -202,24 +277,25 @@ Publishing to `public` would then reach all four. Whether a channel can instead 
 version is already in the channels before it, so that a review can't be passed through
 automatically, is a rule to design when there is such a channel.
 
-## 6. API
+## 7. API
 
-Changes to [api-proposal.md](api-proposal.md):
+What changes in [api-proposal.md](api-proposal.md). Endpoints not listed keep their behaviour.
 
-| Method & path | Request body | Success | Notes |
-|---|---|---|---|
-| `POST /contentitems/{identifier}/publish` | `{ languages: ["zxx", "fr"], channel: "preview" }` | `200` | publishes the listed variants' drafts to the channel and every channel before it. `409` if any has no draft |
-| the same | `{ languages: ["zxx", "fr"], from: "preview", channel: "public" }` | `200` | promotes. `409` if any listed variant has nothing in `from`; `400` if `from` doesn't come before `channel` |
-| `POST …/variants/{language}/publish` | the same, without `languages` | `200` | one variant |
-| `GET …/variants/{language}/channels/{channel}` | — | `200` | the delivery read, replacing `…/live`. `404` if the variant has nothing in the channel |
-| `DELETE …/variants/{language}/channels/{channel}` | — | `204` | unpublish. `409` if a later channel still shows the variant |
-| `POST /channels/{channel}/search/withcontent` | a search query | `200` | searches one channel's index, replacing `/search/withcontent` |
+| Base design | With channels | Notes |
+|---|---|---|
+| `POST /contentitems/{identifier}/publish` with `{ languages }` | the same path, with `{ languages, channel }` | publishes the listed variants' drafts to the channel and every channel before it. `409` if any has no draft |
+| — | the same path, with `{ languages, from, channel }` | promotes, for example from `preview` to `public`. `409` if any listed variant has nothing in `from`; `400` if `from` doesn't come before `channel` |
+| `POST …/variants/{language}/publish` with no body | the same path, with `{ channel }` or `{ from, channel }` | one variant |
+| `GET …/variants/{language}/live` | `GET …/variants/{language}/channels/{channel}` | the delivery read. `404` if the variant has nothing in the channel |
+| — | `DELETE …/variants/{language}/channels/{channel}` | unpublish, `204`. `409` if a later channel still shows the variant. The base design describes unpublishing but has no endpoint for it |
+| `POST /search/withcontent` | `POST /channels/{channel}/search/withcontent` | searches one channel's index |
 
 - **`channel` is required**, like `language`. Nothing becomes public because a client left a
   field out. The response lists every channel that was updated.
 - **The channel is in the path of every delivery read**, so access to `preview` can be restricted
   by URL.
-- **The variant envelope** `{ language, working, live }` becomes:
+- **The variant envelope** `{ language, working, live }`, returned by both the content-level and
+  variant-level `GET`, becomes:
 
   ```json
   {
@@ -233,14 +309,17 @@ Changes to [api-proposal.md](api-proposal.md):
   ```
 
   A channel the variant isn't published to is `null`.
-- **A version's response** carries `state` and `channels`, as in [§1](#state).
+- **A version's response,** and each entry in a variant's history, carries `state` and
+  `channels`, as in [§2](#state).
 
-## 7. Open questions
+## 8. Open questions
 
 - **Publishing several content items together.** Promoting a page along with everything it links
   to. A publish covers one content item today.
-- **Previewing the unpublished draft.** Whether an author can also see the current draft rendered,
-  before publishing it to `preview`, and which channel its references and base layer resolve in.
+- **Previewing the unpublished draft.** How an author sees the current draft in the frontend before
+  publishing it to `preview`. The lean is to show the draft only for the item being edited, and
+  resolve everything it references in `preview`. Drafts aren't indexed, so a draft wouldn't appear
+  in lists or search.
 - **Who may publish where.** Publishing to `public` probably needs a different permission from
   publishing to `preview`, as does reading `preview`.
 - **Channel history.** A channel row records only the current version. "What was public last
@@ -248,7 +327,7 @@ Changes to [api-proposal.md](api-proposal.md):
   [content-model-redesign.md §2](content-model-redesign.md#what-it-costs), with a channel on each
   entry.
 
-## 8. Counter-proposal: push publish
+## 9. Counter-proposal: push publish
 
 Run a separate instance of the service for each environment. Authors work in the preview
 instance, and publishing **pushes** content from there to the public instance, which has its own
@@ -259,7 +338,7 @@ database, index and files.
 - **Isolation.** Drafts and preview content are never in the public system, so no bug or missing
   permission there can expose them.
 - **Independence.** Load, outages and deployments on one side don't affect the other.
-- **A simpler model.** Each instance needs only the redesign's working and live pointers.
+- **A simpler model.** Each instance needs only the base design's working and live pointers.
 
 **What it needs that channels don't:**
 
@@ -271,7 +350,7 @@ database, index and files.
 - **Reconciliation.** A way to find and repair differences between the instances.
 - **Compatible versions** of the service and its content types on both sides.
 
-With channels, each of these is a transaction or a query in one database.
+With channels, none of this is needed, because there is one instance and one database.
 
 **Why channels are preferred:** they give the same editorial workflow for much less machinery.
 Push publish becomes the better choice if public content has to be kept physically separate from
