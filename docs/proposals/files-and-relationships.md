@@ -476,9 +476,9 @@ Deleting a content item follows the same `409` and `?force=true` rule as deletin
   publish knows a File is already there. Ideas so far, sketched in
   [WIP_publishing.md](WIP_publishing.md):
   - **Publish records:** freeform publish-time data, such as a File's CDN URL, that a content
-    type's publish hook reads, creates and updates. Records belong to a content item, variant or
-    version, and outlive versions, so a hook can see that a File is already on the CDN and skip
-    the upload. They're kept apart from content item `data` and from the `file` row.
+    type's publish hook reads, creates and updates. Each record belongs to a version. A hook can
+    look at earlier versions' records to see that a File is already on the CDN, and skip the
+    upload. They're kept apart from content item `data` and from the `file` row.
   - Configured **publish targets**, like storage backends, whose type selects a handler.
   - **Phase 1, synchronous:** the publish runs its hooks, then moves the pointers in one
     transaction, multi-variant publishes included, and responds `200`. A failed hook means

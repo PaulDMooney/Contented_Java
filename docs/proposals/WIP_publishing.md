@@ -25,26 +25,23 @@ Publishing is built in two phases:
 ## 1. Publish records
 
 A **publish record** is freeform publish-time data that a content type's publish hook can read,
-create and update. A content item can have many, at the scope of the content item, a variant, or
-a version.
+create and update. Each record belongs to one version, and a version can have many.
 
 ```sql
 CREATE TABLE publish_record (
   record_id         uuid        PRIMARY KEY,
-  identifier        uuid        NOT NULL REFERENCES content_item ON DELETE CASCADE,
-  variant_id        uuid        REFERENCES content_variant ON DELETE CASCADE,          -- null: content-item scope
-  version_id        uuid        REFERENCES content_variant_version ON DELETE SET NULL, -- the version that last wrote it
+  version_id        uuid        NOT NULL REFERENCES content_variant_version ON DELETE CASCADE,
   kind              text        NOT NULL,   -- the hook's namespace: 'cdn-file'
   record_key        text        NOT NULL,   -- the hook's key within it: 'cdn-main:$.file'
   data              jsonb       NOT NULL,   -- freeform, owned by the hook
   created_datetime  timestamptz NOT NULL,
-  updated_datetime  timestamptz NOT NULL
+  updated_datetime  timestamptz NOT NULL,
+  UNIQUE (version_id, kind, record_key)     -- so a hook can find and update its own
 );
-
--- one record per scope, kind and key, so a hook can find and update its own
-CREATE UNIQUE INDEX ON publish_record
-  (identifier, coalesce(variant_id, '00000000-0000-0000-0000-000000000000'), kind, record_key);
 ```
+
+A record says what publishing *that version* produced. Publishing another version never changes
+it.
 
 ### Why not a field on the version
 
@@ -53,11 +50,8 @@ preferred because:
 
 - **Versions stay unchanged once live.** A publish-time field that hooks write, and might rewrite
   later, would make live and archived versions mutable.
-- **Records outlive versions.** "Has this File been published before, and where?" is a question
-  about the variant's publishing history, not about one version. A record answers it with one
-  lookup. A field would mean finding and reading the previous live version, which may have been
-  unpublished.
-- **Several records, at several scopes.** A field is one blob per version.
+- **Several records.** Each hook finds and updates its own by kind and key. A field is one blob
+  that every hook shares.
 
 ### Example: a Document's PDF on a CDN
 
@@ -67,24 +61,25 @@ The Document's publish hook keeps one `cdn-file` record per File it publishes:
 {
   "fileId": "F1",
   "target": "cdn-main",
-  "path": "docs/annual-report-2025.pdf",
-  "url": "https://cdn.example.com/docs/annual-report-2025.pdf",
-  "previousUrls": []
+  "path": "files/9f86d0….pdf",
+  "url": "https://cdn.example.com/files/9f86d0….pdf"
 }
 ```
 
-On publish, the hook looks up its records for the variant:
+On publish, the hook looks for a record of the same File at the same path:
 
-1. **No record:** the File has never been published. Upload it and create the record.
-2. **A record with the same File and path:** it's already on the CDN. Skip the upload.
-3. **A record whose path changed:** upload to the new path, set up a redirect from the old path
-   the record still holds, and update the record, moving the old URL into `previousUrls`.
+1. **On this version:** an earlier attempt already uploaded it. Nothing to do.
+2. **On another version of the variant:** it's already on the CDN, for example because the new
+   version only fixed a typo. Copy the data into a record for this version, and skip the upload.
+3. **Neither:** upload it and create the record.
 
-Indexing reads the records for the live version's variant, so the search document carries the
-CDN URL.
+The records of earlier versions are also the history of a Document's URLs. If the URL changed, the
+hook can set up a redirect from the one in the previously live version's record.
 
-The lookup in steps 2 and 3 also makes the hook **idempotent**: running it twice does the work
-once. That matters for retries, and for phase 2.
+Indexing reads the live version's records, so the search document carries the CDN URL.
+
+The lookup also makes the hook **idempotent**: running it twice does the work once. That matters
+for retries, and for phase 2.
 
 ### Publish targets
 
@@ -106,10 +101,10 @@ publishing:
 `POST .../publish` does all its work before it responds:
 
 1. **Run the publish hooks** for each variant being published: uploads, publish records, anything
-   else the content type needs. No database transaction is held open while external work runs.
+   else the content type needs. Each record is saved as soon as its work is done. No database
+   transaction is held open while external work runs.
 2. **Commit in one transaction:** for every variant in the publish, move the working pointer to
-   live and write the publish records. This is the same pointer move as before, with the hooks'
-   results added.
+   live. This is the same pointer move as before.
 3. **After commit, re-index** the variants that went live.
 4. **Respond `200`.**
 
@@ -122,8 +117,8 @@ Publishing `zxx` on its own changes what every language variant merges with, so 
 re-indexed.
 
 **If a hook fails, nothing goes live.** The publish responds with an error and no pointer moves.
-Anything a hook already uploaded is harmless: the next attempt finds it through the publish
-record and doesn't upload it again.
+Anything a hook already uploaded is harmless: its record belongs to a version that isn't live, so
+nothing reads it, and the next attempt finds it and doesn't upload again.
 
 **If the draft changed while the hooks ran,** for example a concurrent edit or a second publish,
 the commit in step 2 finds that the working pointer no longer names the version the hooks ran
@@ -172,10 +167,14 @@ To be designed. The direction so far:
   - **Content-addressed** (`files/9f86d0….pdf`): the same File always lands at the same path, so
     it never needs re-uploading or purging, and can be cached forever.
   - **Friendly path** (`docs/annual-report.pdf`): readable, stable URLs, but a replaced PDF is a
-    different File at the same path, so the CDN has to be purged.
-- **Shared Files across content items.** Each content item keeps its own publish records, so two
-  Documents publishing the same File to the same path each upload it once unless the hook also
-  checks the target itself, or uses content-addressed paths.
+    different File at the same path, so the CDN has to be purged. It also makes older versions'
+    records wrong, since the path they name now holds a different File.
+
+  The lean is content-addressed, as in the example above, with a friendly URL as a redirect to it
+  if one is needed.
+- **Shared Files across content items.** The hook looks for records within one variant, so two
+  Documents publishing the same File each upload it once, unless the hook also checks the target
+  itself or looks for the File in every content item's records.
 - **Unpublish and delete.** Whether unpublishing or deleting content removes what its publish
   hooks put on a target, or leaves that to cleanup.
 - **Hooks and ordering.** Publish now has a hook phase before its commit, which is part of the
